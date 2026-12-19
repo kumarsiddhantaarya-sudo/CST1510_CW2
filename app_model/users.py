@@ -3,10 +3,15 @@ users.py - Week 10: everything about users, now stored in the database.
 
 generate_hash and is_valid_hash are the Week 9 functions, unchanged.
 register_user and login_user keep the same shape: they return (True or False, message).
+Lockout: 3 wrong passwords locks the account for 3 minutes (added after Week 11).
 """
 
 import sqlite3     #lets us catch the database errors (like a duplicate username)
+import time        #lets us read the current time, to work out when a lock ends
 import bcrypt      #library that hashes passwords safely
+
+MAX_ATTEMPTS = 3   #wrong passwords allowed before the account is locked
+LOCK_SECONDS = 180 #how long the lock lasts (3 minutes)
 
 
 # ---- passwords (Week 9) ------------------------------------------------
@@ -74,6 +79,62 @@ def delete_user(conn, username):
     conn.commit()                              #save the change
 
 
+#This is the lockout part, if there are 3 wrong passwords, user will get locked out for 3 minutes
+
+def create_lockout_table(conn):
+    """Make the table that remembers failed attempts (does nothing if it exists)."""
+    #One row per username: failed attempts so far, and when the lock ends (0 = not locked)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS login_attempts (
+               username TEXT PRIMARY KEY,
+               attempts INTEGER NOT NULL DEFAULT 0,
+               locked_until REAL NOT NULL DEFAULT 0
+           )"""
+    )
+    conn.commit()
+
+
+def seconds_locked(conn, username):
+    """How many seconds are left on the lock. 0 means not locked."""
+    row = conn.execute(
+        "SELECT locked_until FROM login_attempts WHERE username = ?", (username,)
+    ).fetchone()
+    if row is None:                            #never failed a login, so not locked
+        return 0
+    remaining = row[0] - time.time()           #lock end time minus now
+    return int(remaining) + 1 if remaining > 0 else 0
+
+
+def record_failure(conn, username):
+    """Count a wrong password. Returns attempts left, or 0 if the account is now locked."""
+    row = conn.execute(
+        "SELECT attempts FROM login_attempts WHERE username = ?", (username,)
+    ).fetchone()
+    attempts = (row[0] if row else 0) + 1      #one more failed attempt
+
+    if attempts >= MAX_ATTEMPTS:
+        #Too many wrong tries which starts the lock and reset the counter
+        conn.execute(
+            "INSERT OR REPLACE INTO login_attempts (username, attempts, locked_until) VALUES (?, 0, ?)",
+            (username, time.time() + LOCK_SECONDS),
+        )
+        conn.commit()
+        return 0
+
+    conn.execute(
+        "INSERT OR REPLACE INTO login_attempts (username, attempts, locked_until) VALUES (?, ?, 0)",
+        (username, attempts),
+    )
+    conn.commit()
+    return MAX_ATTEMPTS - attempts
+
+
+def clear_attempts(conn, username):
+    """A successful login wipes the failed-attempt count."""
+    conn.execute("DELETE FROM login_attempts WHERE username = ?", (username,))
+    conn.commit()
+
+
 # ---- register and log in (Week 9, now using the database) --------------
 
 def register_user(conn, username, password):
@@ -94,13 +155,28 @@ def register_user(conn, username, password):
 
 def login_user(conn, username, password):
     """Check a username and password. Returns (True or False, a message)."""
-    user = get_user(conn, username.strip())    #look the user up in the database
+    name = username.strip()
+
+    #1. Is this account locked? If so, refuse, even if the password is right
+    wait = seconds_locked(conn, name)
+    if wait > 0:
+        minutes, seconds = divmod(wait, 60)
+        return False, f"This account is locked. Try again in {minutes}m {seconds}s."
+
+    #2. Not locked, so look the user up and check the password
+    user = get_user(conn, name)
     #user[2] is the password_hash, because the columns are: id (0), username (1), password_hash (2), role (3)
     #"user is not None" makes sure the user exists before we try to read user[2]
     if user is not None and is_valid_hash(password, user[2]):
+        clear_attempts(conn, name)             #reset the counter after a good login
         return True, "Welcome back!"
-    #The same message is used for an unknown username and for a wrong password, so an attacker cannot tell which one was wrong.
-    return False, "Wrong username or password."
+
+    #3. Wrong: count it. The same message is used for an unknown username and for a wrong
+    #password, so an attacker cannot tell which one was wrong.
+    left = record_failure(conn, name)
+    if left == 0:
+        return False, "Too many failed attempts. This account is locked for 3 minutes."
+    return False, f"Wrong username or password. {left} attempt(s) left."
 
 
 def migrate_users_file(conn, path):
